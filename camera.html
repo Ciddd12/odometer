@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kamera Odometer</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0f141b; color: #e8edf4; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 16px; }
+  video, img { display: block; width: 100%; max-height: 70vh; object-fit: contain; background: #000; border-radius: 12px; }
+  .bar { display: flex; gap: 10px; margin-top: 12px; }
+  button, select { font: inherit; border-radius: 12px; min-height: 50px; }
+  button { flex: 1; border: 0; background: #5b8cff; color: #0f141b; font-weight: 700; cursor: pointer; }
+  button.alt { background: #2b3645; color: #e8edf4; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  select { width: 100%; margin-top: 10px; padding: 0 12px; background: #182029; color: #e8edf4; border: 1px solid #2b3645; }
+  #msg { background: #3b1d20; color: #ff8a80; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; font-weight: 600; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="msg" role="alert" hidden></div>
+  <video id="video" autoplay playsinline muted></video>
+  <img id="shot" alt="Hasil foto" hidden>
+  <div id="liveBar" class="bar">
+    <button type="button" id="snap" disabled>📷 Ambil foto</button>
+    <button type="button" id="retry" class="alt" hidden>Coba lagi</button>
+  </div>
+  <div id="shotBar" class="bar" hidden>
+    <button type="button" id="redo" class="alt">Ulangi</button>
+    <button type="button" id="use">Pakai foto</button>
+  </div>
+  <select id="cams" aria-label="Pilih kamera" hidden></select>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.hash.slice(1));
+  const target = params.get('origin') || '';
+  const nonce = params.get('n') || '';
+  // Foto hanya boleh dikirim ke halaman web app Apps Script.
+  const targetOk = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/i.test(target);
+
+  let stream = null;
+  let blob = null;
+  let ackTimer = null;
+
+  function showMsg(t) { $('msg').textContent = t; $('msg').hidden = !t; }
+  function stop() {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    stream = null;
+  }
+
+  async function start(deviceId) {
+    stop();
+    showMsg('');
+    $('snap').disabled = true;
+    $('retry').hidden = true;
+    const video = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    if (deviceId) video.deviceId = { exact: deviceId };
+    else video.facingMode = { ideal: 'environment' };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: video, audio: false });
+      $('video').srcObject = stream;
+      listCameras();
+    } catch (e) {
+      const why = {
+        NotAllowedError: 'Izin kamera ditolak. Klik ikon di kiri alamat web, izinkan Kamera, lalu tekan Coba lagi.',
+        NotFoundError: 'Kamera tidak ditemukan di perangkat ini.',
+        NotReadableError: 'Kamera sedang dipakai aplikasi lain (mis. Zoom/Meet). Tutup dulu, lalu tekan Coba lagi.'
+      };
+      showMsg(why[e.name] || ('Kamera gagal dibuka: ' + e.message));
+      $('retry').hidden = false;
+    }
+  }
+
+  async function listCameras() {
+    const list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    const sel = $('cams');
+    sel.innerHTML = '';
+    list.forEach((d, i) => {
+      const o = document.createElement('option');
+      o.value = d.deviceId;
+      o.textContent = d.label || ('Kamera ' + (i + 1));
+      sel.appendChild(o);
+    });
+    const track = stream && stream.getVideoTracks()[0];
+    if (track) sel.value = track.getSettings().deviceId;
+    sel.hidden = list.length < 2;
+  }
+
+  function review(on) {
+    $('video').hidden = on;
+    $('shot').hidden = !on;
+    $('liveBar').hidden = on;
+    $('shotBar').hidden = !on;
+    $('use').disabled = false;
+  }
+
+  $('video').addEventListener('loadeddata', () => { $('snap').disabled = false; });
+  $('snap').addEventListener('click', () => {
+    const v = $('video');
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0);  // tidak di-mirror, angka tetap terbaca
+    c.toBlob((b) => {
+      blob = b;
+      $('shot').src = URL.createObjectURL(b);
+      review(true);
+    }, 'image/jpeg', 0.92);
+  });
+  $('redo').addEventListener('click', () => { clearTimeout(ackTimer); showMsg(''); review(false); });
+  $('use').addEventListener('click', () => {
+    if (!window.opener) return showMsg('Sambungan ke form terputus. Tutup jendela ini, lalu tekan Buka kamera lagi.');
+    $('use').disabled = true;
+    window.opener.postMessage({ type: 'odo-photo', n: nonce, blob: blob }, target);
+    ackTimer = setTimeout(() => {
+      $('use').disabled = false;
+      showMsg('Form tidak merespons. Tutup jendela ini, lalu tekan Buka kamera lagi.');
+    }, 4000);
+  });
+  window.addEventListener('message', (e) => {
+    if (e.origin !== target || !e.data || e.data.type !== 'odo-ack' || e.data.n !== nonce) return;
+    clearTimeout(ackTimer);
+    stop();
+    window.close();
+  });
+  $('retry').addEventListener('click', () => start());
+  $('cams').addEventListener('change', (e) => start(e.target.value));
+  window.addEventListener('pagehide', stop);
+
+  if (!targetOk) {
+    showMsg('Buka kamera lewat tombol di form Input Odometer.');
+    $('video').hidden = true;
+    $('liveBar').hidden = true;
+  } else if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showMsg('Browser ini tidak mendukung kamera. Gunakan Chrome atau Edge terbaru.');
+  } else {
+    start();
+  }
+})();
+</script>
+</body>
+</html>
